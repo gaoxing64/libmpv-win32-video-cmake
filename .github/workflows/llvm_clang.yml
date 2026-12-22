@@ -96,7 +96,7 @@ jobs:
             git init src_packages/llvm
             git -C src_packages/llvm remote add origin https://github.com/llvm/llvm-project.git
             git -C src_packages/llvm sparse-checkout init --cone
-            git -C src_packages/llvm sparse-checkout set compiler-rt runtimes libcxx libcxxabi libunwind openmp cmake llvm/cmake llvm/include llvm/utils/llvm-lit llvm/utils/lit third-party
+            git -C src_packages/llvm sparse-checkout set compiler-rt runtimes libcxx libcxxabi libunwind libc openmp cmake llvm/cmake llvm/include llvm/utils/llvm-lit llvm/utils/lit third-party
             git -C src_packages/llvm fetch --depth 1 --filter=blob:none origin ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
             git -C src_packages/llvm checkout -q FETCH_HEAD
           fi
