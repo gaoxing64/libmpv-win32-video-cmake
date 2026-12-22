@@ -17,6 +17,7 @@ ExternalProject_Add(zstd
         -Dzlib=disabled
         -Dlzma=disabled
         -Dlz4=disabled
+        -Dc_args=-DDYNAMIC_APXF=0
     BUILD_COMMAND ${EXEC} ninja -C <BINARY_DIR>
     INSTALL_COMMAND ${EXEC} ninja -C <BINARY_DIR> install
     LOG_DOWNLOAD 1 LOG_UPDATE 1 LOG_CONFIGURE 1 LOG_BUILD 1 LOG_INSTALL 1
