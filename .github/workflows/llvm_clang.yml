@@ -62,11 +62,33 @@ jobs:
       - name: Fixing restored clang root permissions
         if: ${{ steps.clang_artifact.outcome == 'success' }}
         run: |
+          set -euo pipefail
           chmod -R u+x clang_root/bin clang_root/libexec 2>/dev/null || true
           find clang_root/install_rustup -type f -path '*/bin/*' -exec chmod u+x {} + 2>/dev/null || true
-          ls -la clang_root/bin/clang* clang_root/bin/x86_64-w64-mingw32-gcc || true
+          # upload-artifact flattens symlinks into regular copies; restore llvm-driver symlinks
+          # so out-of-process -cc1 invocations dispatch correctly (otherwise: clang clang -cc1).
+          if [ ! -f clang_root/bin/llvm ]; then
+            cp -f clang_root/bin/clang clang_root/bin/llvm
+            chmod u+x clang_root/bin/llvm
+          fi
+          LLVM_HASH=$(sha256sum clang_root/bin/llvm | awk '{print $1}')
+          echo "Canonical llvm-driver: clang_root/bin/llvm ($LLVM_HASH)"
+          for f in clang_root/bin/*; do
+            [ -f "$f" ] || continue
+            [ -L "$f" ] && continue
+            base=$(basename "$f")
+            [ "$base" = "llvm" ] && continue
+            h=$(sha256sum "$f" | awk '{print $1}')
+            if [ "$h" = "$LLVM_HASH" ]; then
+              ln -sf llvm "$f"
+              echo "Restored symlink: $base -> llvm"
+            fi
+          done
+          ls -la clang_root/bin/llvm clang_root/bin/clang* clang_root/bin/x86_64-w64-mingw32-gcc || true
           clang_root/bin/clang --version
           clang_root/bin/x86_64-w64-mingw32-gcc --version
+          printf '.text\n.globl _t\n_t:\nret\n' | clang_root/bin/clang -target x86_64-pc-windows-gnu -c -x assembler-with-cpp - -o /tmp/cc1_smoke.o
+          rm -f /tmp/cc1_smoke.o
 
       - name: Loading x86_64 toolchain
         id: x86_64_cache
