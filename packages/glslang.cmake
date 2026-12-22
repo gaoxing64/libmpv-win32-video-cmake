@@ -3,7 +3,6 @@ ExternalProject_Add(glslang
     SOURCE_DIR ${SOURCE_LOCATION}
     GIT_CLONE_FLAGS "--sparse --filter=tree:0"
     GIT_CLONE_POST_COMMAND "sparse-checkout set --no-cone /* !Test"
-    GIT_REMOTE_NAME origin
     # Pinned to the revision shaderc expects (google/shaderc DEPS). Tracking
     # main here let the shader toolchain versions drift apart and broke the
     # shaderc build.

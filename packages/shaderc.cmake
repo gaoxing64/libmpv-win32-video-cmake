@@ -5,7 +5,6 @@ ExternalProject_Add(shaderc
         spirv-tools
     GIT_REPOSITORY https://github.com/google/shaderc.git
     SOURCE_DIR ${SOURCE_LOCATION}
-    GIT_REMOTE_NAME origin
     # Pinned: this revision's DEPS pins the glslang/spirv-headers/spirv-tools
     # revisions used below, so the shader toolchain stays self-consistent.
     GIT_TAG 5bcaaaec711d
