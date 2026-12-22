@@ -1,0 +1,736 @@
+diff --git a/meson.build b/meson.build
+index 8fed718..04be127 100644
+--- a/meson.build
++++ b/meson.build
+@@ -220,6 +220,7 @@ sources = files(
+ 
+     ## Video
+     'video/csputils.c',
++    'video/decode/live_sei.c',
+     'video/decode/vd_lavc.c',
+     'video/filter/refqueue.c',
+     'video/filter/vf_format.c',
+diff --git a/options/options.c b/options/options.c
+index e8b590a..c9d38db 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -45,6 +45,7 @@
+ #include "video/filter/refqueue.h"
+ #include "video/hwdec.h"
+ #include "video/image_writer.h"
++#include "video/decode/live_sei.h"
+ #include "sub/osd.h"
+ #include "sub/sd.h"
+ #include "player/core.h"
+@@ -997,6 +998,7 @@ static const m_option_t mp_opts[] = {
+ #endif
+ 
+     {"sws", OPT_SUBSTRUCT(sws_opts, sws_conf)},
++    {"", OPT_SUBSTRUCT(live_sei_opts, live_sei_conf)},
+ 
+ #if HAVE_ZIMG
+     {"zimg", OPT_SUBSTRUCT(zimg_opts, zimg_conf)},
+diff --git a/options/options.h b/options/options.h
+index 26a7913..e6fc861 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -431,6 +431,7 @@ typedef struct MPOpts {
+     struct sws_opts *sws_opts;
+     struct zimg_opts *zimg_opts;
+     struct egl_opts *egl_opts;
++    struct live_sei_opts *live_sei_opts;
+ 
+     int cuda_device;
+ } MPOpts;
+diff --git a/player/command.c b/player/command.c
+index da61e1c..4cc59b6 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -514,6 +514,14 @@ static int mp_property_pid(void *ctx, struct m_property *prop,
+ }
+ 
+ /// filename with path (RO)
++static int mp_property_live_sei_json(void *ctx, struct m_property *prop,
++                                     int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    return m_property_strdup_ro(action, arg,
++                                mpctx->live_sei_json ? mpctx->live_sei_json : "");
++}
++
+ static int mp_property_path(void *ctx, struct m_property *prop,
+                             int action, void *arg)
+ {
+@@ -4749,6 +4757,7 @@ static const struct m_property mp_properties_base[] = {
+     {"video-dec-params", mp_property_dec_imgparams},
+     {"video-params", mp_property_vd_imgparams},
+     {"video-frame-info", mp_property_video_frame_info},
++    {"live-sei-json", mp_property_live_sei_json},
+     M_PROPERTY_ALIAS("video-format", "current-tracks/video/codec"),
+     M_PROPERTY_ALIAS("video-codec", "current-tracks/video/codec-desc"),
+     M_PROPERTY_ALIAS("dwidth", "video-out-params/dw"),
+diff --git a/player/core.h b/player/core.h
+index 2889d35..79d83f1 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -379,6 +379,10 @@ typedef struct MPContext {
+     /* timestamp of video frame currently visible on screen
+      * (or at least queued to be flipped by VO) */
+     double video_pts;
++    char *live_sei_json;
++    double live_sei_last_pts;
++    bool live_sei_has_last_pts;
++    int64_t live_sei_last_notify_ns;
+     // Last seek target.
+     double last_seek_pts;
+     // Frame duration field from demuxer. Only used for duration of the last
+diff --git a/player/video.c b/player/video.c
+index 6043022..a5d64f1 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -40,7 +40,10 @@
+ #include "video/hwdec.h"
+ #include "filters/f_decoder_wrapper.h"
+ #include "filters/f_enhancement_pair.h"
++#include <libavutil/buffer.h>
++#include <string.h>
+ #include "video/out/vo.h"
++#include "video/decode/live_sei.h"
+ 
+ #include "core.h"
+ #include "command.h"
+@@ -124,9 +127,62 @@ void reset_video_state(struct MPContext *mpctx)
+     mpctx->display_sync_error = 0;
+     mpctx->display_sync_active = 0;
+ 
++    if (mpctx->live_sei_json) {
++        talloc_free(mpctx->live_sei_json);
++        mpctx->live_sei_json = NULL;
++        mpctx->live_sei_has_last_pts = false;
++        mpctx->live_sei_last_notify_ns = 0;
++        mp_notify_property(mpctx, "live-sei-json");
++    } else {
++        mpctx->live_sei_has_last_pts = false;
++    }
++
+     mpctx->video_status = mpctx->vo_chain ? STATUS_SYNCING : STATUS_EOF;
+ }
+ 
++static void update_live_sei(struct MPContext *mpctx, struct mp_image *img)
++{
++    if (!mpctx->opts->live_sei_opts->extract) {
++        if (mpctx->live_sei_json) {
++            talloc_free(mpctx->live_sei_json);
++            mpctx->live_sei_json = NULL;
++            mpctx->live_sei_has_last_pts = false;
++            mpctx->live_sei_last_notify_ns = 0;
++            mp_notify_property(mpctx, "live-sei-json");
++        }
++        return;
++    }
++
++    int64_t now_ns = mp_time_ns();
++    if (img && img->live_sei && img->live_sei->data) {
++        const char *json = (const char *)img->live_sei->data;
++        if (img->pts != MP_NOPTS_VALUE) {
++            mpctx->live_sei_last_pts = img->pts;
++            mpctx->live_sei_has_last_pts = true;
++        }
++        bool empty = !mpctx->live_sei_json || !mpctx->live_sei_json[0];
++        bool changed = empty || strcmp(mpctx->live_sei_json, json) != 0;
++        if (changed && (empty || now_ns - mpctx->live_sei_last_notify_ns >= 200000000LL)) {
++            talloc_free(mpctx->live_sei_json);
++            mpctx->live_sei_json = talloc_strdup(mpctx, json);
++            mpctx->live_sei_last_notify_ns = now_ns;
++            mp_notify_property(mpctx, "live-sei-json");
++        }
++    } else if (mpctx->live_sei_json && mpctx->live_sei_json[0] &&
++               img && img->pts != MP_NOPTS_VALUE && mpctx->live_sei_has_last_pts)
++    {
++        if (img->pts < mpctx->live_sei_last_pts - 1.0) {
++            mpctx->live_sei_last_pts = img->pts;
++        } else if (img->pts - mpctx->live_sei_last_pts >= 5.0) {
++            talloc_free(mpctx->live_sei_json);
++            mpctx->live_sei_json = NULL;
++            mpctx->live_sei_has_last_pts = false;
++            mpctx->live_sei_last_notify_ns = 0;
++            mp_notify_property(mpctx, "live-sei-json");
++        }
++    }
++}
++
+ void uninit_video_out(struct MPContext *mpctx)
+ {
+     uninit_video_chain(mpctx);
+@@ -1287,6 +1343,7 @@ void write_video(struct MPContext *mpctx)
+     }
+ 
+     mpctx->video_pts = mpctx->next_frames[0]->pts;
++    update_live_sei(mpctx, mpctx->next_frames[0]);
+     mpctx->last_frame_duration =
+         mpctx->next_frames[0]->pkt_duration / mpctx->video_speed;
+ 
+diff --git a/video/decode/live_sei.c b/video/decode/live_sei.c
+new file mode 100644
+index 0000000..ded6d3b
+--- /dev/null
++++ b/video/decode/live_sei.c
+@@ -0,0 +1,347 @@
++/*
++ * This file is part of mpv.
++ *
++ * Generic H.264 / HEVC SEI JSON metadata extractor.
++ */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "live_sei.h"
++
++#ifndef LIVE_SEI_STANDALONE_TEST
++#include <libavutil/buffer.h>
++#include "mpv_talloc.h"
++#include "options/m_config.h"
++#include "options/m_option.h"
++
++#define OPT_BASE_STRUCT struct live_sei_opts
++
++const struct m_sub_options live_sei_conf = {
++    .opts = (const m_option_t[]){
++        {"live-sei-extract", OPT_BOOL(extract)},
++        {"live-sei-payload-type", OPT_INT(payload_type), M_RANGE(0, 1000)},
++        {"live-sei-filter", OPT_STRING(filter)},
++        {0}
++    },
++    .size = sizeof(struct live_sei_opts),
++    .defaults = &(const struct live_sei_opts){
++        .extract = false,
++        .payload_type = 100,
++        .filter = NULL,
++    },
++};
++
++struct mp_live_sei_entry {
++    bool valid;
++    int64_t pts;
++    AVBufferRef *buf;
++};
++
++struct mp_live_sei_ring {
++    struct mp_live_sei_entry entries[MP_LIVE_SEI_RING_SIZE];
++    size_t write_idx;
++};
++
++struct mp_live_sei_ring *mp_live_sei_ring_new(void *talloc_parent)
++{
++    return talloc_zero(talloc_parent, struct mp_live_sei_ring);
++}
++
++void mp_live_sei_ring_clear(struct mp_live_sei_ring *ring)
++{
++    if (!ring)
++        return;
++    for (size_t i = 0; i < MP_LIVE_SEI_RING_SIZE; i++) {
++        if (ring->entries[i].buf)
++            av_buffer_unref(&ring->entries[i].buf);
++        ring->entries[i].valid = false;
++        ring->entries[i].pts = 0;
++    }
++    ring->write_idx = 0;
++}
++
++void mp_live_sei_ring_put(struct mp_live_sei_ring *ring,
++                          int64_t pts,
++                          AVBufferRef *buf)
++{
++    if (!ring || !buf) {
++        if (buf)
++            av_buffer_unref(&buf);
++        return;
++    }
++    for (size_t i = 0; i < MP_LIVE_SEI_RING_SIZE; i++) {
++        if (ring->entries[i].valid && ring->entries[i].pts == pts) {
++            av_buffer_unref(&ring->entries[i].buf);
++            ring->entries[i].buf = buf;
++            return;
++        }
++    }
++    struct mp_live_sei_entry *slot = &ring->entries[ring->write_idx];
++    if (slot->buf)
++        av_buffer_unref(&slot->buf);
++    slot->valid = true;
++    slot->pts = pts;
++    slot->buf = buf;
++    ring->write_idx = (ring->write_idx + 1) % MP_LIVE_SEI_RING_SIZE;
++}
++
++AVBufferRef *mp_live_sei_ring_take(struct mp_live_sei_ring *ring, int64_t pts)
++{
++    if (!ring)
++        return NULL;
++    for (size_t i = 0; i < MP_LIVE_SEI_RING_SIZE; i++) {
++        if (ring->entries[i].valid && ring->entries[i].pts == pts) {
++            AVBufferRef *out = ring->entries[i].buf;
++            ring->entries[i].buf = NULL;
++            ring->entries[i].valid = false;
++            ring->entries[i].pts = 0;
++            return out;
++        }
++    }
++    return NULL;
++}
++#endif
++
++int mp_live_sei_nal_length_size(bool is_hevc,
++                                const uint8_t *extradata,
++                                int extradata_size)
++{
++    if (!extradata || extradata_size <= 0)
++        return 0;
++    if (is_hevc) {
++        if (extradata_size >= 23 && extradata[0] == 1)
++            return (extradata[21] & 0x03) + 1;
++    } else {
++        if (extradata_size >= 7 && extradata[0] == 1)
++            return (extradata[4] & 0x03) + 1;
++    }
++    return 0;
++}
++
++static bool is_json_trim_byte(uint8_t c)
++{
++    return c == 0 || c == ' ' || c == '\t' || c == '\r' || c == '\n';
++}
++
++static bool has_substring(const char *haystack, size_t hay_len, const char *needle)
++{
++    if (!needle || !needle[0])
++        return true;
++    size_t needle_len = strlen(needle);
++    if (needle_len > hay_len)
++        return false;
++    for (size_t i = 0; i + needle_len <= hay_len; i++) {
++        if (memcmp(haystack + i, needle, needle_len) == 0)
++            return true;
++    }
++    return false;
++}
++
++static bool parse_sei_rbsp(const uint8_t *src,
++                           size_t src_len,
++                           int target_type,
++                           const char *filter,
++                           char **out_json,
++                           size_t *out_len)
++{
++    if (src_len == 0 || src_len > MP_LIVE_SEI_MAX_PAYLOAD * 2)
++        return false;
++
++    uint8_t *rbsp = malloc(src_len);
++    if (!rbsp)
++        return false;
++
++    size_t rbsp_len = 0;
++    for (size_t i = 0; i < src_len; i++) {
++        if (i >= 2 && src[i] == 0x03 && src[i - 1] == 0x00 && src[i - 2] == 0x00)
++            continue;
++        rbsp[rbsp_len++] = src[i];
++    }
++
++    bool matched = false;
++    size_t off = 0;
++    while (off < rbsp_len) {
++        if (rbsp[off] == 0x80 && off + 2 >= rbsp_len)
++            break;
++
++        int payload_type = 0;
++        while (off < rbsp_len && rbsp[off] == 0xff) {
++            if (payload_type > 1000000) {
++                off = rbsp_len;
++                break;
++            }
++            payload_type += 255;
++            off++;
++        }
++        if (off >= rbsp_len)
++            break;
++        payload_type += rbsp[off++];
++
++        size_t payload_size = 0;
++        while (off < rbsp_len && rbsp[off] == 0xff) {
++            if (payload_size > MP_LIVE_SEI_MAX_PAYLOAD) {
++                off = rbsp_len;
++                break;
++            }
++            payload_size += 255;
++            off++;
++        }
++        if (off >= rbsp_len)
++            break;
++        payload_size += rbsp[off++];
++        if (payload_size > rbsp_len - off)
++            break;
++
++        if (payload_type == target_type && payload_size > 0 &&
++            payload_size <= MP_LIVE_SEI_MAX_PAYLOAD)
++        {
++            const uint8_t *p = rbsp + off;
++            size_t start = 0;
++            size_t end = payload_size;
++            while (end > start && is_json_trim_byte(p[end - 1]))
++                end--;
++            while (start < end && is_json_trim_byte(p[start]))
++                start++;
++
++            size_t len = end - start;
++            if (len >= 2 && p[start] == '{' && p[end - 1] == '}' &&
++                has_substring((const char *)(p + start), len, filter))
++            {
++                char *copy = malloc(len + 1);
++                if (copy) {
++                    memcpy(copy, p + start, len);
++                    copy[len] = '\0';
++                    *out_json = copy;
++                    *out_len = len;
++                    matched = true;
++                    break;
++                }
++            }
++        }
++        off += payload_size;
++    }
++
++    free(rbsp);
++    return matched;
++}
++
++static bool handle_nalu(bool is_hevc,
++                        const uint8_t *nalu,
++                        size_t len,
++                        int target_type,
++                        const char *filter,
++                        char **out_json,
++                        size_t *out_len)
++{
++    if (is_hevc) {
++        if (len < 3)
++            return false;
++        int nal_type = (nalu[0] >> 1) & 0x3f;
++        if (nal_type != 39 && nal_type != 40)
++            return false;
++        return parse_sei_rbsp(nalu + 2, len - 2, target_type, filter, out_json, out_len);
++    }
++    if (len < 2)
++        return false;
++    int nal_type = nalu[0] & 0x1f;
++    if (nal_type != 6)
++        return false;
++    return parse_sei_rbsp(nalu + 1, len - 1, target_type, filter, out_json, out_len);
++}
++
++static bool scan_annex_b(bool is_hevc,
++                         const uint8_t *data,
++                         size_t size,
++                         int target_type,
++                         const char *filter,
++                         char **out_json,
++                         size_t *out_len)
++{
++    size_t i = 0;
++    while (i + 3 < size) {
++        size_t sc_len = 0;
++        if (data[i] == 0 && data[i + 1] == 0) {
++            if (data[i + 2] == 1) {
++                sc_len = 3;
++            } else if (data[i + 2] == 0 && i + 3 < size && data[i + 3] == 1) {
++                sc_len = 4;
++            }
++        }
++        if (!sc_len) {
++            i++;
++            continue;
++        }
++        size_t nalu_start = i + sc_len;
++        size_t j = nalu_start;
++        while (j + 2 < size) {
++            if (data[j] == 0 && data[j + 1] == 0 &&
++                (data[j + 2] == 1 || (j + 3 < size && data[j + 2] == 0 && data[j + 3] == 1)))
++                break;
++            j++;
++        }
++        size_t nalu_end = (j + 2 < size) ? j : size;
++        if (nalu_end > nalu_start &&
++            handle_nalu(is_hevc, data + nalu_start, nalu_end - nalu_start,
++                        target_type, filter, out_json, out_len))
++            return true;
++        i = nalu_end;
++    }
++    return false;
++}
++
++static bool scan_length_prefixed(bool is_hevc,
++                                 const uint8_t *data,
++                                 size_t size,
++                                 int nal_length_size,
++                                 int target_type,
++                                 const char *filter,
++                                 char **out_json,
++                                 size_t *out_len)
++{
++    size_t pos = 0;
++    while (pos + (size_t)nal_length_size <= size) {
++        size_t nalu_len = 0;
++        for (int k = 0; k < nal_length_size; k++)
++            nalu_len = (nalu_len << 8) | data[pos + k];
++        pos += (size_t)nal_length_size;
++        if (nalu_len == 0 || nalu_len > size - pos)
++            return false;
++        if (handle_nalu(is_hevc, data + pos, nalu_len,
++                        target_type, filter, out_json, out_len))
++            return true;
++        pos += nalu_len;
++    }
++    return false;
++}
++
++static bool starts_with_annex_b(const uint8_t *data, size_t size)
++{
++    return (size >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1) ||
++           (size >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1);
++}
++
++bool mp_live_sei_extract_packet(bool is_hevc,
++                                const uint8_t *data,
++                                size_t size,
++                                int nal_length_size,
++                                int target_type,
++                                const char *filter,
++                                char **out_json,
++                                size_t *out_len)
++{
++    if (!data || size < 4 || !out_json || !out_len)
++        return false;
++    *out_json = NULL;
++    *out_len = 0;
++
++    if (nal_length_size >= 1 && nal_length_size <= 4) {
++        if (scan_length_prefixed(is_hevc, data, size, nal_length_size,
++                                 target_type, filter, out_json, out_len))
++            return true;
++        if (starts_with_annex_b(data, size))
++            return scan_annex_b(is_hevc, data, size, target_type, filter, out_json, out_len);
++        return false;
++    }
++    return scan_annex_b(is_hevc, data, size, target_type, filter, out_json, out_len);
++}
+diff --git a/video/decode/live_sei.h b/video/decode/live_sei.h
+new file mode 100644
+index 0000000..89111e0
+--- /dev/null
++++ b/video/decode/live_sei.h
+@@ -0,0 +1,64 @@
++/*
++ * This file is part of mpv.
++ *
++ * Generic H.264 / HEVC SEI JSON metadata extractor (e.g. payloadType=100)
++ * with PTS-keyed ring buffer for frame-accurate delivery across B-frames,
++ * demuxer cache, and seek/time-shift.
++ */
++
++#ifndef MP_LIVE_SEI_H
++#define MP_LIVE_SEI_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define MP_LIVE_SEI_MAX_PAYLOAD (64 * 1024)
++#define MP_LIVE_SEI_RING_SIZE   64
++
++struct live_sei_opts {
++    bool extract;
++    int payload_type;
++    char *filter;
++};
++
++extern const struct m_sub_options live_sei_conf;
++
++/* Returns AVCC/HVCC length-prefix size (1..4), or 0 for Annex-B / unknown. */
++int mp_live_sei_nal_length_size(bool is_hevc,
++                                const uint8_t *extradata,
++                                int extradata_size);
++
++/*
++ * Scans one compressed video packet (Annex-B or AVCC/HVCC length-prefixed)
++ * for an SEI payload matching target_type whose stripped text is a JSON object
++ * ({...}) and (when filter is non-empty) contains filter as a substring.
++ *
++ * On match, writes a NUL-terminated copy into a newly malloc'd buffer stored in
++ * *out_json and its byte length (excluding NUL) in *out_len, and returns true.
++ * Caller must free(*out_json).
++ */
++bool mp_live_sei_extract_packet(bool is_hevc,
++                                const uint8_t *data,
++                                size_t size,
++                                int nal_length_size,
++                                int target_type,
++                                const char *filter,
++                                char **out_json,
++                                size_t *out_len);
++
++#ifndef LIVE_SEI_STANDALONE_TEST
++struct AVBufferRef;
++struct mp_live_sei_ring;
++
++struct mp_live_sei_ring *mp_live_sei_ring_new(void *talloc_parent);
++void mp_live_sei_ring_clear(struct mp_live_sei_ring *ring);
++void mp_live_sei_ring_put(struct mp_live_sei_ring *ring,
++                          int64_t pts,
++                          struct AVBufferRef *buf);
++/* Transfers ownership of AVBufferRef* if matched; returns NULL otherwise. */
++struct AVBufferRef *mp_live_sei_ring_take(struct mp_live_sei_ring *ring,
++                                          int64_t pts);
++#endif
++
++#endif
+diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
+index 6ecb233..2f22519 100644
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -45,7 +45,10 @@
+ #include "video/hwdec.h"
+ #include "video/img_format.h"
+ #include "video/mp_image.h"
++#include <libavutil/buffer.h>
++#include <string.h>
+ #include "video/mp_image_pool.h"
++#include "video/decode/live_sei.h"
+ #include "demux/demux.h"
+ #include "demux/stheader.h"
+ #include "demux/packet.h"
+@@ -201,6 +204,9 @@ typedef struct lavc_ctx {
+     struct vd_lavc_params *opts;
+     struct m_config_cache *hwdec_opts_cache;
+     struct hwdec_opts *hwdec_opts;
++    struct m_config_cache *live_sei_opts_cache;
++    struct live_sei_opts *live_sei_opts;
++    struct mp_live_sei_ring *sei_ring;
+     struct mp_codec_params *codec;
+     AVCodecContext *avctx;
+     AVFrame *pic;
+@@ -926,6 +932,7 @@ static void flush_all(struct mp_filter *vd)
+         talloc_free(ctx->requeue_packets[n]);
+     ctx->num_requeue_packets = 0;
+ 
++    mp_live_sei_ring_clear(ctx->sei_ring);
+     reset_avctx(vd);
+ }
+ 
+@@ -1247,6 +1254,30 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
+ 
+     mp_set_av_packet(ctx->avpkt, pkt, &ctx->codec_timebase);
+ 
++    m_config_cache_update(ctx->live_sei_opts_cache);
++    if (ctx->live_sei_opts->extract && pkt && ctx->avpkt->pts != AV_NOPTS_VALUE &&
++        (avctx->codec_id == AV_CODEC_ID_H264 || avctx->codec_id == AV_CODEC_ID_HEVC))
++    {
++        bool is_hevc = (avctx->codec_id == AV_CODEC_ID_HEVC);
++        int nal_len = mp_live_sei_nal_length_size(is_hevc, avctx->extradata,
++                                                  avctx->extradata_size);
++        char *json = NULL;
++        size_t json_len = 0;
++        if (mp_live_sei_extract_packet(is_hevc, ctx->avpkt->data,
++                                       ctx->avpkt->size, nal_len,
++                                       ctx->live_sei_opts->payload_type,
++                                       ctx->live_sei_opts->filter,
++                                       &json, &json_len))
++        {
++            AVBufferRef *buf = av_buffer_alloc(json_len + 1);
++            if (buf) {
++                memcpy(buf->data, json, json_len + 1);
++                mp_live_sei_ring_put(ctx->sei_ring, ctx->avpkt->pts, buf);
++            }
++            free(json);
++        }
++    }
++
+     int ret = avcodec_send_packet(avctx, pkt ? ctx->avpkt : NULL);
+     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+         return ret;
+@@ -1332,6 +1363,9 @@ static int decode_frame(struct mp_filter *vd)
+     mpi->dts = mp_pts_from_av(ctx->pic->pkt_dts, &ctx->codec_timebase);
+     mpi->pkt_duration = mp_pts_from_av(ctx->pic->duration, &ctx->codec_timebase);
+ 
++    if (ctx->live_sei_opts->extract && ctx->pic->pts != AV_NOPTS_VALUE)
++        mpi->live_sei = mp_live_sei_ring_take(ctx->sei_ring, ctx->pic->pts);
++
+     av_frame_unref(ctx->pic);
+ 
+     MP_TARRAY_APPEND(ctx, ctx->delay_queue, ctx->num_delay_queue, mpi);
+@@ -1481,6 +1515,7 @@ static void vd_lavc_destroy(struct mp_filter *vd)
+ {
+     vd_ffmpeg_ctx *ctx = vd->priv;
+ 
++    mp_live_sei_ring_clear(ctx->sei_ring);
+     uninit_avctx(vd);
+ 
+     mp_mutex_destroy(&ctx->dr_lock);
+@@ -1513,6 +1548,9 @@ static struct mp_decoder *create(struct mp_filter *parent,
+     ctx->opts = ctx->opts_cache->opts;
+     ctx->hwdec_opts_cache = m_config_cache_alloc(ctx, vd->global, &hwdec_conf);
+     ctx->hwdec_opts = ctx->hwdec_opts_cache->opts;
++    ctx->live_sei_opts_cache = m_config_cache_alloc(ctx, vd->global, &live_sei_conf);
++    ctx->live_sei_opts = ctx->live_sei_opts_cache->opts;
++    ctx->sei_ring = mp_live_sei_ring_new(ctx);
+     ctx->codec = codec;
+     ctx->decoder = talloc_strdup(ctx, decoder);
+     ctx->hwdec_swpool = mp_image_pool_new(ctx);
+diff --git a/video/mp_image.c b/video/mp_image.c
+index c0887c1..47f0769 100644
+--- a/video/mp_image.c
++++ b/video/mp_image.c
+@@ -234,6 +234,7 @@ static void mp_image_destructor(void *ptr)
+     av_buffer_unref(&mpi->a53_cc);
+     av_buffer_unref(&mpi->dovi);
+     av_buffer_unref(&mpi->film_grain);
++    av_buffer_unref(&mpi->live_sei);
+     for (int n = 0; n < mpi->num_ff_side_data; n++)
+         av_buffer_unref(&mpi->ff_side_data[n].buf);
+     talloc_free(mpi->ff_side_data);
+@@ -369,6 +370,7 @@ struct mp_image *mp_image_new_ref(struct mp_image *img)
+     ref_buffer(&new->a53_cc);
+     ref_buffer(&new->dovi);
+     ref_buffer(&new->film_grain);
++    ref_buffer(&new->live_sei);
+ 
+     new->ff_side_data = talloc_memdup(NULL, new->ff_side_data,
+                         new->num_ff_side_data * sizeof(new->ff_side_data[0]));
+@@ -409,6 +411,7 @@ struct mp_image *mp_image_new_dummy_ref(struct mp_image *img)
+     new->a53_cc = NULL;
+     new->dovi = NULL;
+     new->film_grain = NULL;
++    new->live_sei = NULL;
+     new->num_ff_side_data = 0;
+     new->ff_side_data = NULL;
+     new->enhancement_layer = NULL;
+@@ -581,6 +584,7 @@ void mp_image_copy_attributes(struct mp_image *dst, struct mp_image *src)
+     assign_bufref(&dst->icc_profile, src->icc_profile);
+     assign_bufref(&dst->dovi, src->dovi);
+     assign_bufref(&dst->film_grain, src->film_grain);
++    assign_bufref(&dst->live_sei, src->live_sei);
+     assign_bufref(&dst->a53_cc, src->a53_cc);
+ 
+     for (int n = 0; n < dst->num_ff_side_data; n++)
+diff --git a/video/mp_image.h b/video/mp_image.h
+index f5c1562..677ec41 100644
+--- a/video/mp_image.h
++++ b/video/mp_image.h
+@@ -126,6 +126,8 @@ typedef struct mp_image {
+     struct AVBufferRef *dovi;
+     // Film grain data, if any
+     struct AVBufferRef *film_grain;
++    // Generic extracted SEI JSON (NUL-terminated), if any
++    struct AVBufferRef *live_sei;
+     // Other side data we don't care about.
+     struct mp_ff_side_data *ff_side_data;
+     int num_ff_side_data;
